@@ -8,7 +8,7 @@ namespace {
 // 四脚轻触开关要连接按下时才导通的两组触点，不能连接同侧已短接的两脚。
 // 如果是按键模块，信号 S 接 D 引脚，GND 共地，供电按模块要求连接。
 // 默认按下输出 LOW；若模块按下输出 HIGH，请将 ACTIVE_LOW 改为 false。
-const int PINS[COUNT] = {4, 5, 6, 7};
+const int PINS[COUNT] = {4, 5, 6, 7, 13};
 const bool ACTIVE_LOW = true;
 const unsigned long DEBOUNCE_MS = 20;
 

@@ -33,15 +33,20 @@
 */
 
 #include <Arduino.h>
+#if defined(ARDUINO_ARCH_RENESAS)
+#include <WDT.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include "Buttons.h"
 #include "ControllerDisplay.h"
 #include "Ultrasonic.h"
 
-// true：供 VOFA 的 FireWater 协议绘图；false：供串口助手人工阅读。
-// 两种格式互斥，避免带标签的文字混入绘图数据帧。
-const bool VOFA_OUTPUT = true;
+// 输出格式：
+// 0 = 紧凑游戏手柄帧（默认，体积缩小 ~70%，最稳、最低延迟，专供 Windows 虚拟手柄）
+// 1 = VOFA FireWater 17 通道帧（需用 VOFA 绘图时改 1，Windows 程序同样兼容）
+// 2 = 串口助手可读文字
+const uint8_t SERIAL_OUTPUT_MODE = 0;
 // 死机排查：改为 false 并重新上传，可完全跳过 OLED/I2C 初始化和刷新。
 const bool OLED_ENABLED = true;
 
@@ -58,19 +63,32 @@ const int J2_DEADZONE = 40;
 const float J1_GAIN = 1.0f;
 const float J2_GAIN = 1.0f;
 
+// 轴互换：设为 true 时将摇杆的 X 轴和 Y 轴对调（X 变成 Y，Y 变成 X），
+// 串口输出与 OLED 显示会同步生效。
+const bool J1_SWAP_XY = false;
+const bool J2_SWAP_XY = false;
+
 // 轴反向：对应方向与预期相反时，把 false 改为 true。
-const bool J1_INVERT_X = false;
-const bool J1_INVERT_Y = false;
+// 已按当前 OLED（INVERT_DISPLAY_X=true）与 Windows 默认四轴反转同步对齐八个方向。
+const bool J1_INVERT_X = true;
+const bool J1_INVERT_Y = true;
 const bool J2_INVERT_X = false;
 const bool J2_INVERT_Y = false;
 // =====================================================
 
 const int ADC_MAX = 1023;
+const int ADC_NOMINAL_CENTER = 512;
+const int CALIBRATION_CENTER_MIN = 250;
+const int CALIBRATION_CENTER_MAX = 770;
 const int AXIS_MAX = 1000;
 const unsigned long SAMPLE_INTERVAL_MS = 5;
-const unsigned long REPORT_INTERVAL_MS = 50;
+const unsigned long REPORT_INTERVAL_MS = 25;   // 40Hz 上报；紧凑帧仅 ~20 字节，串口占用 < 10%。
 const unsigned long DEBOUNCE_MS = 20;
 const int CALIBRATION_SAMPLES = 32;
+// UNO R4 WiFi 使用 write_raw() 硬件移位寄存器直发（每次最多 4 字节 ≈ 0.35ms），
+// 彻底绕开核心库 UART::write() 的 while(!tx_empty) 中断死锁风险。
+const size_t WIFI_SERIAL_CHUNK_BYTES = 4;
+const uint32_t WATCHDOG_TIMEOUT_MS = 2500;
 
 struct JoystickConfig {
   int xPin;
@@ -95,8 +113,8 @@ struct JoystickState {
 };
 
 const JoystickConfig JOYSTICKS[] = {
-  {A2, A1, 2, J1_DEADZONE, J1_GAIN, J1_INVERT_X, J1_INVERT_Y},
-  {A3, A0, 3, J2_DEADZONE, J2_GAIN, J2_INVERT_X, J2_INVERT_Y}
+  {J1_SWAP_XY ? A1 : A2, J1_SWAP_XY ? A2 : A1, 2, J1_DEADZONE, J1_GAIN, J1_INVERT_X, J1_INVERT_Y},
+  {J2_SWAP_XY ? A0 : A3, J2_SWAP_XY ? A3 : A0, 3, J2_DEADZONE, J2_GAIN, J2_INVERT_X, J2_INVERT_Y}
 };
 const size_t JOYSTICK_COUNT = sizeof(JOYSTICKS) / sizeof(JOYSTICKS[0]);
 JoystickState states[JOYSTICK_COUNT] = {};
@@ -106,12 +124,12 @@ unsigned long lastReportAt = 0;
 char serialFrame[256];
 size_t serialFrameLength = 0;
 size_t serialFrameOffset = 0;
-unsigned long lastSerialChunkAt = 0;
 
 // 显式声明，确保 Arduino 自动生成函数原型时能识别自定义结构体。
 int processAxis(int raw, int center, int deadzone, float gain, bool invert);
 void sampleJoystick(const JoystickConfig &config, JoystickState &state,
                     unsigned long now);
+void printCompactFrame();
 void printVofaFrame();
 void printTextFrame();
 void sendSerialFrame(const char *frame, int length, size_t capacity);
@@ -127,8 +145,11 @@ int processAxis(int raw, int center, int deadzone, float gain, bool invert)
     return 0;
   }
 
-  // 正负两侧分别计算有效行程；扣除死区后从 0 连续增长到满量程。
-  const int travel = (offset > 0 ? ADC_MAX - center : center) - deadzone;
+  // 取中心到 0 与 ADC_MAX 中较短的一侧作为对称有效行程：
+  // 即使摇杆供电电压低于 ADC 参考电压（如 3.3V 供电导致中心在 ~340~380），
+  // 正负两侧也能保持一致的高灵敏度且推到底均可达到 ±1000。
+  const int halfSpan = center < (ADC_MAX - center) ? center : (ADC_MAX - center);
+  const int travel = halfSpan - deadzone;
   if (travel <= 0) {
     return 0;  // 防止异常校准中心或过大死区导致除以零。
   }
@@ -153,8 +174,13 @@ void calibrateCenters()
     delay(SAMPLE_INTERVAL_MS);  // 仅启动校准阶段等待，正常采集使用 millis()。
   }
   for (size_t i = 0; i < JOYSTICK_COUNT; ++i) {
-    states[i].centerX = (sumsX[i] + CALIBRATION_SAMPLES / 2) / CALIBRATION_SAMPLES;
-    states[i].centerY = (sumsY[i] + CALIBRATION_SAMPLES / 2) / CALIBRATION_SAMPLES;
+    const int avgX = (sumsX[i] + CALIBRATION_SAMPLES / 2) / CALIBRATION_SAMPLES;
+    const int avgY = (sumsY[i] + CALIBRATION_SAMPLES / 2) / CALIBRATION_SAMPLES;
+    // 若上电或看门狗自动复位瞬间摇杆正被推动导致中心明显偏离，回退到理论中心 512。
+    states[i].centerX = (avgX >= CALIBRATION_CENTER_MIN && avgX <= CALIBRATION_CENTER_MAX)
+                        ? avgX : ADC_NOMINAL_CENTER;
+    states[i].centerY = (avgY >= CALIBRATION_CENTER_MIN && avgY <= CALIBRATION_CENTER_MAX)
+                        ? avgY : ADC_NOMINAL_CENTER;
   }
 }
 
@@ -205,20 +231,15 @@ void serviceSerialOutput()
     return;
   }
 #if defined(ARDUINO_UNOR4_WIFI) && defined(NO_USB)
-  // WiFi 默认 Serial 是 UART->ESP32 USB 桥，availableForWrite() 未实现，恒为 0。
-  // 不用该值判断能否发送。115200 波特率下每 1ms 最多发 8 字节，
-  // 单次正常发送耗时约 0.7ms，并为上一块的最后一个字节留出发送时间。
-  const unsigned long nowUs = micros();
-  if (nowUs - lastSerialChunkAt < 1000) {
-    return;
-  }
-  lastSerialChunkAt = nowUs;
+  // WiFi 默认 Serial 是 UART->ESP32 USB 桥。核心库 UART::write() 依赖 TXI 中断
+  // 并在 while(!tx_empty) 无超时死等，容易在中断竞争时锁死；
+  // 改用 write_raw() 直接轮询硬件移位寄存器 TEND，每次仅发 4 字节（~0.35ms），
+  // 物理上不会丢中断死锁，也不阻塞摇杆采样与超声波测距。
   size_t count = serialFrameLength - serialFrameOffset;
-  if (count > 8) {
-    count = 8;
+  if (count > WIFI_SERIAL_CHUNK_BYTES) {
+    count = WIFI_SERIAL_CHUNK_BYTES;
   }
-  // 选择 UART 的缓冲区重载，避免退化为连续的单字节 write 调用。
-  const size_t sent = Serial.write(
+  const size_t sent = Serial.write_raw(
     reinterpret_cast<uint8_t *>(serialFrame + serialFrameOffset), count);
 #else
   const int space = Serial.availableForWrite();
@@ -242,12 +263,33 @@ void serviceSerialOutput()
   }
 }
 
+void printCompactFrame()
+{
+  // 超紧凑手柄帧：P:j1x,j1y,j2x,j2y,btn_mask,dist_cm,lt\n（仅约 16~32 字节）
+  // btn_mask 位定义：bit0=A, bit1=B, bit2=X, bit3=Y, bit4=L3, bit5=R3。
+  const uint8_t buttonMask =
+    (Buttons::isPressed(Buttons::A) ? 1u : 0u) |
+    (Buttons::isPressed(Buttons::B) ? 2u : 0u) |
+    (Buttons::isPressed(Buttons::X) ? 4u : 0u) |
+    (Buttons::isPressed(Buttons::Y) ? 8u : 0u) |
+    (states[0].pressed ? 16u : 0u) |
+    (states[1].pressed ? 32u : 0u);
+  char frame[64];
+  const int length = snprintf(frame, sizeof(frame),
+    "P:%d,%d,%d,%d,%u,%d,%d\n",
+    states[0].x, states[0].y, states[1].x, states[1].y,
+    static_cast<unsigned int>(buttonMask),
+    Ultrasonic::distanceCm(),
+    Buttons::isPressed(Buttons::LT) ? 1 : 0);
+  sendSerialFrame(frame, length, sizeof(frame));
+}
+
 void printVofaFrame()
 {
-  // 原 14 通道顺序不变，追加距离和刹车状态。
+  // 原 16 通道顺序不变，末尾追加通道 16：D13 左扳机 LT（0/1）。
   char frame[256];
   const int length = snprintf(frame, sizeof(frame),
-    "joystick:%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\r\n",
+    "joystick:%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\r\n",
     states[0].x, states[0].y, states[1].x, states[1].y,
     states[0].pressed ? 1 : 0, states[1].pressed ? 1 : 0,
     states[0].rawX, states[0].rawY, states[1].rawX, states[1].rawY,
@@ -255,7 +297,8 @@ void printVofaFrame()
     Buttons::isPressed(Buttons::B) ? 1 : 0,
     Buttons::isPressed(Buttons::X) ? 1 : 0,
     Buttons::isPressed(Buttons::Y) ? 1 : 0,
-    Ultrasonic::distanceCm(), Ultrasonic::brakePressed() ? 1 : 0);
+    Ultrasonic::distanceCm(), Ultrasonic::brakePressed() ? 1 : 0,
+    Buttons::isPressed(Buttons::LT) ? 1 : 0);
   sendSerialFrame(frame, length, sizeof(frame));
 }
 
@@ -264,7 +307,7 @@ void printTextFrame()
   char frame[256];
   const int length = snprintf(frame, sizeof(frame),
     "J1 rawX=%d rawY=%d X=%d Y=%d Z=%d | "
-    "J2 rawX=%d rawY=%d X=%d Y=%d Z=%d | A=%d B=%d X=%d Y=%d | DistanceCm=%d Brake=%d\r\n",
+    "J2 rawX=%d rawY=%d X=%d Y=%d Z=%d | A=%d B=%d X=%d Y=%d LT=%d | DistanceCm=%d Brake=%d\r\n",
     states[0].rawX, states[0].rawY, states[0].x, states[0].y,
     states[0].pressed ? 1 : 0,
     states[1].rawX, states[1].rawY, states[1].x, states[1].y,
@@ -273,6 +316,7 @@ void printTextFrame()
     Buttons::isPressed(Buttons::B) ? 1 : 0,
     Buttons::isPressed(Buttons::X) ? 1 : 0,
     Buttons::isPressed(Buttons::Y) ? 1 : 0,
+    Buttons::isPressed(Buttons::LT) ? 1 : 0,
     Ultrasonic::distanceCm(), Ultrasonic::brakePressed() ? 1 : 0);
   sendSerialFrame(frame, length, sizeof(frame));
 }
@@ -281,9 +325,10 @@ void submitDisplayState()
 {
   const ControllerDisplay::Snapshot snapshot = {
     states[0].x, states[0].y, states[1].x, states[1].y,
-    states[0].pressed, states[1].pressed,
+    states[0].pressed, states[1].pressed, Buttons::isPressed(Buttons::LT),
     Buttons::isPressed(Buttons::A), Buttons::isPressed(Buttons::B),
-    Buttons::isPressed(Buttons::X), Buttons::isPressed(Buttons::Y)
+    Buttons::isPressed(Buttons::X), Buttons::isPressed(Buttons::Y),
+    Ultrasonic::distanceCm()
   };
   ControllerDisplay::submit(snapshot);
 }
@@ -291,7 +336,12 @@ void submitDisplayState()
 void setup()
 {
   Serial.begin(115200);
-#if !defined(NO_USB)
+#if defined(ARDUINO_UNOR4_WIFI) && defined(NO_USB)
+  // 预热一次标准写并等待硬件移位完成，确保 SCI 发送器使能后再由 loop() 使用 write_raw()。
+  uint8_t warmup = '\n';
+  Serial.write(&warmup, 1);
+  Serial.flush();
+#elif !defined(NO_USB)
   // 仅原生 USB 目标：允许未拉高 DTR 的串口助手接收数据。
   (void)Serial.dtr();
 #endif
@@ -318,10 +368,17 @@ void setup()
   lastSampleAt = now;
   lastReportAt = now;
   submitDisplayState();
+#if defined(ARDUINO_ARCH_RENESAS)
+  // 启用硬件看门狗：若因外部干扰或底层驱动异常导致主循环卡死，约 2.5 秒后自动复位恢复。
+  WDT.begin(WATCHDOG_TIMEOUT_MS);
+#endif
 }
 
 void loop()
 {
+#if defined(ARDUINO_ARCH_RENESAS)
+  WDT.refresh();
+#endif
   Ultrasonic::update();
   const unsigned long now = millis();
   // 无符号时间差也能正确处理 millis() 计数回绕。
@@ -336,7 +393,9 @@ void loop()
 
   if (now - lastReportAt >= REPORT_INTERVAL_MS) {
     lastReportAt = now;
-    if (VOFA_OUTPUT) {
+    if (SERIAL_OUTPUT_MODE == 0) {
+      printCompactFrame();
+    } else if (SERIAL_OUTPUT_MODE == 1) {
       printVofaFrame();
     } else {
       printTextFrame();
